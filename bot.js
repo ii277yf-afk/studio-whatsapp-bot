@@ -190,8 +190,8 @@ async function notifyOwner(msg) {
   return ok;
 }
 
-// صورة المبنى من بره: تشتغل تلقائي لما ملف building.jpg يتحط جنب الكود
-const PHOTO_FILE = path.join(__dirname, "building.jpg");
+// صورة المبنى من بره: تشتغل تلقائي لما ملف الصورة يتحط جنب الكود
+const PHOTO_FILE = path.join(__dirname, "5890993275550765351_119.jpg");
 const PHOTO_URL = `${process.env.RENDER_EXTERNAL_URL || "https://studio-whatsapp-bot-7qd9.onrender.com"}/building.jpg`;
 const PHOTO_T = {
   ar: "صورة المبنى", en: "Building photo", fr: "Photo du bâtiment", es: "Foto del edificio", de: "Foto vom Gebäude",
