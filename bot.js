@@ -15,7 +15,9 @@ const { TOKEN, PHONE_ID, VERIFY_TOKEN, OWNER_NUMBER, APP_SECRET } = process.env;
 for (const [k, v] of Object.entries({ TOKEN, PHONE_ID, VERIFY_TOKEN, OWNER_NUMBER })) {
   if (!v) { console.error(`❌ المتغير ${k} مش موجود`); process.exit(1); }
 }
-const API = `https://graph.facebook.com/v27.0/${PHONE_ID}/messages`;
+const { LANGS, T } = require("./lang.js");
+const apiFor = (phoneId) => `https://graph.facebook.com/v27.0/${phoneId}/messages`;
+const TRANSLATE = process.env.TRANSLATE === "on"; // زرار ترجمة رسايل العملاء للإدارة
 
 // ====== عدّل هنا ======
 const STUDIO = "استوديو أرح قلبك";
@@ -32,6 +34,9 @@ const HOURS = [14, 15, 16, 17, 18, 19, 20, 21]; // بداية كل موعد (آ�
 const ADDRESS = "التجمع الخامس - كمبوند تمر حنة 1 - فيلا 172";
 const MAPS_LINK = "https://maps.app.goo.gl/84zdCkdqwwqb9MVn6";
 const LOCATION = { latitude: 30.0423336, longitude: 31.5334625, name: STUDIO, address: ADDRESS };
+const ADDRESS_EN = "Villa 172, Tamr Henna 1 Compound, Fifth Settlement, New Cairo, Egypt";
+const STUDIO_CALL = "+201002247922";  // رقم الاستوديو لمكالمات التليفون
+const LANG_WORDS = ["لغة", "اللغة", "language", "lang"];
 const TELEGRAM_LINK = "https://t.me/Astudio_ak";
 const SOCIAL_LINK =
   "▶️ يوتيوب: https://youtube.com/@studio.ak1\n" +
@@ -51,6 +56,27 @@ const isOwner = (phone) => OWNERS.includes(phone);
 // العميل اللي عامل اسم مستخدم ممكن ميتا تبعت معرّفه بدل رقمه
 const hasNumber = (id) => /^\d+$/.test(id);
 const usernames = new Map(); // معرّف العميل -> اسم المستخدم
+// ملفات صغيرة محفوظة على القرص
+const load = (name, def) => { try { return JSON.parse(fs.readFileSync(`/var/data/${name}.json`, "utf8")); } catch { return def; } };
+const store = (name, data) => { try { fs.writeFileSync(`/var/data/${name}.json`, JSON.stringify(data)); } catch (e) { console.error(name, e.message); } };
+// كل شخص نرد عليه من نفس رقم الاستوديو اللي كلّمه
+const routes = load("routes", {});
+function setRoute(id, phoneId) {
+  if (!phoneId || routes[id] === phoneId) return;
+  routes[id] = phoneId; store("routes", routes);
+}
+// لغة كل عميل
+const langs = load("langs", {});
+const setLang = (id, l) => { langs[id] = l; store("langs", langs); };
+const langOf = (id) => langs[id] || "ar";
+const t = (id, key, vars = {}) => T[langOf(id)][key].replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? "");
+const dayIn = (l, iso) => l === "ar" ? dayLabel(iso)
+  : `${new Intl.DateTimeFormat(l, { weekday: "long", timeZone: "UTC" }).format(toUTC(iso))} ${iso.slice(8, 10)}/${iso.slice(5, 7)}`;
+const hourIn = (l, h) => l === "ar" ? hourLabel(h)
+  : new Intl.DateTimeFormat(l, { hour: "numeric", minute: "2-digit", timeZone: "UTC" }).format(new Date(Date.UTC(2000, 0, 1, h)));
+const slotT = (to, date, hour) => `${dayIn(langOf(to), date)} - ${hourIn(langOf(to), hour)}`;
+const detailsT = (b) => `👤 ${b.name}\n🎙️ ${t(b.phone, b.service)}\n📅 ${dayIn(langOf(b.phone), b.date)}\n🕐 ${hourIn(langOf(b.phone), b.hour)}`;
+const addressT = (to) => langOf(to) === "ar" ? ADDRESS : ADDRESS_EN;
 const contactLine = (id) => hasNumber(id)
   ? `الرقم: ${id}\nhttps://wa.me/${id}`
   : `الرقم مخفي${usernames.has(id) ? ` (اسم المستخدم: @${usernames.get(id)})` : ""}`;
@@ -128,10 +154,11 @@ const setSession = (from, s) => sessions.set(from, { ...s, t: Date.now() });
 setInterval(() => { for (const [k, s] of sessions) if (Date.now() - s.t > SESSION_TTL) sessions.delete(k); }, 10 * 60 * 1000);
 
 // ---------- الإرسال ----------
-async function send({ to, ...payload }) {
+async function send({ to, via, ...payload }) {
+  const url = apiFor(via || (to && routes[to]) || PHONE_ID);
   if (to) payload = { ...(hasNumber(to) ? { to } : { recipient: to }), ...payload };
   try {
-    const r = await fetch(API, {
+    const r = await fetch(url, {
       method: "POST",
       headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
       body: JSON.stringify({ messaging_product: "whatsapp", ...payload }),
@@ -155,7 +182,7 @@ const buttons = (to, body, btns) =>
       action: { buttons: btns.slice(0, 3).map((b) => ({ type: "reply", reply: { id: b.id, title: b.title } })) },
     },
   });
-const markRead = (id) => send({ status: "read", message_id: id });
+const markRead = (id, via) => send({ via, status: "read", message_id: id });
 
 async function notifyOwner(msg) {
   const ok = (await Promise.all(OWNERS.map((n) => text(n, msg)))).some(Boolean);
@@ -163,113 +190,139 @@ async function notifyOwner(msg) {
   return ok;
 }
 
-async function sendLocation(to) {
-  await send({ to, type: "location", location: LOCATION });
-  return text(to, `📍 العنوان: ${ADDRESS}\n🗺️ اللوكيشن على الخريطة:\n${MAPS_LINK}`);
-}
+// صورة المبنى من بره: تشتغل تلقائي لما ملف building.jpg يتحط جنب الكود
+const PHOTO_FILE = path.join(__dirname, "building.jpg");
+const PHOTO_URL = `${process.env.RENDER_EXTERNAL_URL || "https://studio-whatsapp-bot-7qd9.onrender.com"}/building.jpg`;
+const PHOTO_T = {
+  ar: "صورة المبنى", en: "Building photo", fr: "Photo du bâtiment", es: "Foto del edificio", de: "Foto vom Gebäude",
+  tr: "Bina fotoğrafı", ur: "عمارت کی تصویر", id: "Foto gedung", ms: "Gambar bangunan", ru: "Фото здания",
+};
+const photoBtn = (to) => fs.existsSync(PHOTO_FILE) ? [{ id: "building", title: `🏢 ${PHOTO_T[langOf(to)]}`.slice(0, 20) }] : [];
 
-const BACK_ROW = { id: "back", title: "↩️ القائمة الرئيسية" };
+async function sendLocation(to) {
+  await send({ to, type: "location", location: { ...LOCATION, address: addressT(to) } });
+  return buttons(to, t(to, "loc", { a: addressT(to), m: MAPS_LINK }), [{ id: "arrived", title: `🚗 ${t(to, "m_arrived")}`.slice(0, 20) }, ...photoBtn(to)]);
+}
 
 // ======================================================================
 //                              قائمة العميل
 // ======================================================================
+// اسم الاختيار بلغة العميل، وتحته الإنجليزي لو لغته عربي
+const row = (to, icon, id, key) => ({
+  id, title: `${icon} ${t(to, key)}`.slice(0, 24),
+  ...(langOf(to) === "ar" ? { description: T.en[key] } : {}),
+});
+const backRow = (to) => row(to, "↩️", "back", "back");
+const SVC_ICONS = { svc_audio: "🎙️", svc_video: "🎬", svc_khatma: "📖" };
+const serviceRows = (to) => Object.keys(SERVICES).map((id) => row(to, SVC_ICONS[id] || "▫️", id, id));
+
+const askLang = (to) =>
+  list(to, "🌐 اختار اللغة اللي تحب نكلمك بيها\nPlease choose your language", "اللغة | Language", "Languages",
+    Object.entries(LANGS).map(([k, name]) => ({ id: `lang_${k}`, title: name })));
+
 const menu = (to) =>
-  list(to, `السلام عليكم 🌙\nأهلاً بيك في ${STUDIO}\nتحب نساعدك في إيه؟`, "اختر الخدمة", "الخدمات", [
-    { id: "svc_audio", title: "🎙️ تسجيل صوت" },
-    { id: "svc_video", title: "🎬 تسجيل فيديو" },
-    { id: "svc_khatma", title: "📖 تسجيل ختمة" },
-    { id: "book", title: "📅 حجز موعد تسجيل" },
-    { id: "my_booking", title: "🗂️ حجوزاتي" },
-    { id: "receive", title: "📥 استلام التسجيلات" },
-    { id: "location", title: "📍 موقع الاستوديو" },
-    { id: "social", title: "🌐 مواقع التواصل" },
-    { id: "support", title: "💬 تواصل مع الدعم" },
+  list(to, t(to, "hello"), t(to, "pick"), t(to, "back"), [
+    ...serviceRows(to),
+    row(to, "📅", "book", "m_book"),
+    row(to, "🗂️", "my_booking", "m_my"),
+    row(to, "📥", "receive", "m_receive"),
+    row(to, "📍", "location", "m_location"),
+    row(to, "🚗", "arrived", "m_arrived"),
+    row(to, "🌐", "social", "m_social"),
+    row(to, "💬", "support", "m_support"),
   ]);
 
-const serviceRows = () => [...Object.entries(SERVICES).map(([id, s]) => ({ id, title: s.name })), BACK_ROW];
+// شرط التسجيل: لازم يكون دارس تجويد
+const askTajweed = (to) => buttons(to, t(to, "taj_q"), [
+  { id: "taj_yes", title: `✅ ${t(to, "yes")}`.slice(0, 20) },
+  { id: "taj_no", title: `❌ ${t(to, "no")}`.slice(0, 20) },
+]);
 
 // prefix: "day_"/"hour_" للعميل، "altday_"/"althour_" للإدارة (اقتراح موعد بديل)
 async function askDay(to, prefix = "day_") {
   const days = upcomingDays();
-  if (!days.length) {
-    sessions.delete(to);
-    return text(to, "للأسف كل المواعيد محجوزة حالياً 🙏\nاكتب: دعم وهنتواصل معاك، أو اكتب: قائمة");
-  }
-  return list(to, "اختار اليوم المناسب:", "اختر اليوم", "الأيام",
-    [...days.map((d) => ({ id: `${prefix}${d.iso}`, title: d.label })), BACK_ROW]);
+  if (!days.length) { sessions.delete(to); return text(to, t(to, "full")); }
+  const ar = langOf(to) === "ar";
+  return list(to, t(to, "day_q"), t(to, "pick"), t(to, "back"),
+    [...days.map((d) => ({ id: `${prefix}${d.iso}`, title: dayIn(langOf(to), d.iso).slice(0, 24), ...(ar ? { description: dayIn("en", d.iso) } : {}) })), backRow(to)]);
 }
 async function askHour(to, date, prefix = "hour_") {
-  const hours = freeHours(date);
-  return list(to, `اختار الساعة المناسبة (${dayLabel(date)}):`, "اختر الساعة", "المواعيد المتاحة",
-    [...hours.map((h) => ({ id: `${prefix}${h}`, title: hourLabel(h) })), BACK_ROW]);
+  const ar = langOf(to) === "ar";
+  return list(to, t(to, "hour_q", { d: dayIn(langOf(to), date) }), t(to, "pick"), t(to, "back"),
+    [...freeHours(date).map((h) => ({ id: `${prefix}${h}`, title: hourIn(langOf(to), h), ...(ar ? { description: hourIn("en", h) } : {}) })), backRow(to)]);
 }
 
 async function handleCustomer(from, id, body, s) {
-  // عميل رقمه مخفي كتب بياناته للدعم
-  if (s.step === "support_contact" && body) {
+  // رسالة للإدارة: توصل زي ما هي
+  if (s.step === "msg" && !id) {
+    if (!body) return text(from, t(from, "support_q"));
     sessions.delete(from);
-    await text(from, "تمام، هيتواصل معاك أحد أعضاء فريق الدعم في أقرب وقت 🤝");
-    return notifyOwner(`💬 عميل عايز دعم\nبياناته: ${body.slice(0, 200)}\n${contactLine(from)}`);
+    const m = { id: nextMsgId++, from, text: body, at: new Date().toISOString() };
+    messages.push(m); messages = messages.slice(-300); store("messages", messages);
+    await sendMessageToOwner(m);
+    return text(from, t(from, "support_ok"));
   }
 
   // الاسم (آخر خطوة في الحجز) ← الطلب يروح للإدارة
   if (s.step === "name") {
-    if (!body) return text(from, "من فضلك اكتب اسمك كتابة ✍️ (أو اكتب: قائمة للإلغاء)");
-    if (body.length < 2 || body.length > 50) return text(from, "الاسم لازم يكون بين 2 و 50 حرف، اكتبه تاني من فضلك:");
+    if (body.length < 2 || body.length > 50) return text(from, t(from, "name_bad"));
     if (confirmedAt(s.date, s.hour) || isPast(s.date, s.hour)) {
       setSession(from, { ...s, step: "hour" });
-      await text(from, "للأسف الموعد ده مبقاش متاح 😅 اختار موعد تاني:");
+      await text(from, t(from, "gone"));
       return askHour(from, s.date);
     }
     const b = {
       id: nextId++, name: body, phone: from, service: s.service, date: s.date, hour: s.hour,
-      status: "pending", createdAt: new Date().toISOString(),
+      tajweed: s.tajweed === true, status: "pending", createdAt: new Date().toISOString(),
     };
     bookings.push(b); saveBookings();
     sessions.delete(from);
-    await text(from,
-      `📨 طلب حجزك وصل وبانتظار تأكيد الإدارة\n\nرقم الطلب: #${b.id}\n${bookingDetails(b)}\n\n` +
-      `هيوصلك تأكيد هنا أول ما الإدارة توافق 🌙\nتقدر تتابع طلبك من «حجوزاتي» في القائمة.`);
+    await text(from, t(from, "sent", { id: b.id, d: detailsT(b) }));
     return sendRequestToOwner(b, "📩 طلب حجز جديد");
   }
 
   if (id && Object.hasOwn(SERVICES, id)) {
-    setSession(from, { step: "day", service: id });
-    await text(from, `*${SERVICES[id].name}*\n${SERVICES[id].info}\n\nمواعيد العمل: ${WORK_HOURS}`);
-    return askDay(from);
+    setSession(from, { step: "tajweed", service: id });
+    await text(from, `*${t(from, id)}*\n${t(from, "free")}\n\n${t(from, "hours")}`);
+    return askTajweed(from);
+  }
+
+  if (s.step === "tajweed") {
+    if (id === "taj_yes") { setSession(from, { ...s, step: "day", tajweed: true }); return askDay(from); }
+    if (id === "taj_no") { sessions.delete(from); return text(from, t(from, "taj_no")); }
+    if (!id) return askTajweed(from);
   }
 
   if (id?.startsWith("day_") && s.step === "day") {
     const date = id.slice(4);
-    if (!upcomingDays().some((d) => d.iso === date)) { await text(from, "اليوم ده مبقاش متاح، اختار يوم تاني:"); return askDay(from); }
+    if (!upcomingDays().some((d) => d.iso === date)) { await text(from, t(from, "gone")); return askDay(from); }
     setSession(from, { ...s, step: "hour", date });
     return askHour(from, date);
   }
 
   if (id?.startsWith("hour_") && s.step === "hour") {
     const hour = Number(id.slice(5));
-    if (!freeHours(s.date).includes(hour)) { await text(from, "الموعد ده مبقاش متاح، اختار موعد تاني:"); return askHour(from, s.date); }
+    if (!freeHours(s.date).includes(hour)) { await text(from, t(from, "gone")); return askHour(from, s.date); }
     const dup = bookings.find((b) => b.phone === from && b.date === s.date && b.hour === hour && ["pending", "confirmed"].includes(b.status));
-    if (dup) { sessions.delete(from); return text(from, `عندك طلب بالفعل على نفس الموعد (#${dup.id}) - ${STATUS_LABEL[dup.status]}\nاكتب: قائمة`); }
+    if (dup) { sessions.delete(from); return text(from, t(from, "dup", { id: dup.id })); }
     setSession(from, { ...s, step: "name", hour });
-    return text(from, hasNumber(from) ? "تمام 👌 اكتب اسمك لإرسال طلب الحجز:" : "تمام 👌 اكتب اسمك ورقم موبايلك في رسالة واحدة لإرسال طلب الحجز:");
+    return text(from, t(from, hasNumber(from) ? "name_q" : "namephone_q"));
   }
 
   // رد العميل على موعد بديل اقترحته الإدارة
   if (id?.startsWith("cus_acc_") || id?.startsWith("cus_dec_")) {
     const b = findBooking(id.slice(8));
-    if (!b || b.phone !== from || b.status !== "alt_proposed") return text(from, "العرض ده مبقاش متاح. اكتب: قائمة");
+    if (!b || b.phone !== from || b.status !== "alt_proposed") return text(from, t(from, "offer_gone"));
     if (id.startsWith("cus_dec_")) {
       b.status = "rejected"; b.note = "العميل رفض الموعد البديل"; saveBookings();
-      await text(from, "تمام، تم إلغاء الطلب 🙏\nتقدر تحجز موعد تاني يناسبك من القائمة، أو اكتب: دعم");
+      await text(from, t(from, "declined"));
       return notifyOwner(`❌ العميل رفض الموعد البديل\nطلب #${b.id}\n${bookingDetails({ ...b, ...b.alt })}\n${contactLine(b.phone)}`);
     }
     // موافقة ← نتحقق إن الموعد لسه فاضي ثم نأكد
     const { date, hour } = b.alt;
-    const taken = confirmedAt(date, hour, b.id);
-    if (taken || isPast(date, hour)) {
+    if (confirmedAt(date, hour, b.id) || isPast(date, hour)) {
       b.status = "pending"; saveBookings();
-      await text(from, "للأسف الموعد ده اتحجز قبل ما توافق 😅 الإدارة هتتواصل معاك بموعد تاني قريب.");
+      await text(from, t(from, "taken"));
       return sendRequestToOwner(b, `⚠️ العميل وافق على الموعد البديل (${dayLabel(date)} ${hourLabel(hour)}) لكنه اتحجز لحد تاني.\nاقترح موعد جديد:`);
     }
     b.date = date; b.hour = hour; delete b.alt;
@@ -277,38 +330,46 @@ async function handleCustomer(from, id, body, s) {
   }
 
   // ضغط على زرار قديم من حجز منتهي
-  if (id?.startsWith("day_") || id?.startsWith("hour_")) {
-    await text(from, "الجلسة انتهت، ابدأ الحجز من جديد 👇");
+  if (/^(day|hour|taj)_/.test(id || "")) {
+    await text(from, t(from, "expired"));
     return menu(from);
   }
 
   switch (id) {
     case "book":
       setSession(from, { step: "service" });
-      return list(from, "تحب تحجز أنهي خدمة؟", "اختر الخدمة", "الخدمات", serviceRows());
+      return list(from, t(from, "which"), t(from, "pick"), t(from, "back"), [...serviceRows(from), backRow(from)]);
 
     case "my_booking": {
       const today = nowInTZ().date;
       const mine = bookings
         .filter((b) => b.phone === from && b.status !== "rejected" && (b.alt?.date || b.date) >= today)
-        .sort((a, b) => (a.date + a.hour).localeCompare(b.date + b.hour));
-      if (!mine.length) return text(from, "مفيش حجوزات قادمة باسمك.\nلو عايز تحجز اكتب: قائمة");
+        .sort((a, b) => a.date.localeCompare(b.date) || a.hour - b.hour);
+      if (!mine.length) return text(from, t(from, "none"));
+      const ST = { pending: "st_pending", alt_proposed: "st_alt", confirmed: "st_confirmed" };
       const lines = mine.map((b) => {
         const d = b.status === "alt_proposed" ? b.alt : b;
-        return `#${b.id} ${svcName(b)} - ${dayLabel(d.date)} - ${hourLabel(d.hour)}\n   ${STATUS_LABEL[b.status]}`;
+        return `#${b.id} ${t(from, b.service)} - ${slotT(from, d.date, d.hour)}\n  ${t(from, ST[b.status])}`;
       });
-      return text(from, `🗂️ حجوزاتك القادمة:\n\n${lines.join("\n\n")}\n\nلتعديل أو إلغاء حجز اكتب: دعم`);
+      return text(from, `🗂️ ${t(from, "m_my")}:\n\n${lines.join("\n\n")}\n\n${t(from, "my_foot")}`);
     }
 
     case "receive":
-      return text(from, `لاستلام تسجيلاتك، ادخل على تليجرام من الرابط ده 👇\n${TELEGRAM_LINK}\n\nولو احتجت مساعدة اكتب: قائمة`);
+      return text(from, t(from, "receive", { l: TELEGRAM_LINK }));
 
     case "social":
-      return text(from, `تابعنا على مواقع التواصل 👇\n${SOCIAL_LINK}\n\nلو عايز ترجع للقائمة اكتب: قائمة`);
+      return text(from, t(from, "social", { l: SOCIAL_LINK }));
 
     case "location":
-      await sendLocation(from);
-      return text(from, `مواعيد العمل: ${WORK_HOURS}\nلو عايز ترجع للقائمة اكتب: قائمة`);
+      await text(from, t(from, "hours"));
+      return sendLocation(from);
+
+    case "building":
+      if (!photoBtn(from).length) return sendLocation(from);
+      return send({ to: from, type: "image", image: { link: PHOTO_URL, caption: `🏢 ${PHOTO_T[langOf(from)]}\n📍 ${addressT(from)}` } });
+
+    case "arrived":
+      return handleArrived(from);
 
     case "support":
       return handleSupport(from);
@@ -318,13 +379,58 @@ async function handleCustomer(from, id, body, s) {
   }
 }
 
-async function handleSupport(from) {
-  if (!hasNumber(from)) {
-    setSession(from, { step: "support_contact" });
-    return text(from, "عشان فريق الدعم يقدر يكلمك، اكتب اسمك ورقم موبايلك في رسالة واحدة 📱\n(أو اكتب: قائمة للإلغاء)");
+// العميل وصل المكان أو تايه: يكلم الاستوديو تليفون ونبلّغ الإدارة
+const arrivedAt = new Map(); // عشان الضغط المتكرر مايزعجش الإدارة
+async function handleArrived(from) {
+  const msg = t(from, "arrived", { p: STUDIO_CALL, a: addressT(from), m: MAPS_LINK });
+  const photo = photoBtn(from);
+  await (photo.length ? buttons(from, msg, photo) : text(from, msg));
+  if (Date.now() - (arrivedAt.get(from) || 0) < 5 * 60 * 1000) return;
+  arrivedAt.set(from, Date.now());
+  const today = nowInTZ().date;
+  const mine = bookings.filter((b) => b.phone === from && b.status === "confirmed" && b.date === today).sort((a, b) => a.hour - b.hour);
+  const info = mine.length
+    ? mine.map((b) => `#${b.id} ${b.name} - ${svcName(b)} - ${hourLabel(b.hour)}`).join("\n")
+    : "مفيش حجز مؤكد ليه النهارده";
+  await notifyOwner(`🚗 عميل وصل المكان أو تايه\n${info}\nلغته: ${LANGS[langOf(from)]}\n${contactLine(from)}`);
+}
+
+// ---------- رسايل العملاء للإدارة ----------
+let messages = load("messages", []);
+let nextMsgId = messages.reduce((m, x) => Math.max(m, x.id), 0) + 1;
+const findMessage = (id) => messages.find((m) => m.id === Number(id));
+function handleSupport(from) {
+  setSession(from, { step: "msg" });
+  return text(from, t(from, "support_q"));
+}
+function sendMessageToOwner(m) {
+  const head = `💬 رسالة من عميل (#${m.id})\nلغته: ${LANGS[langOf(m.from)]}\n${contactLine(m.from)}`;
+  const btns = [
+    { id: `adm_rep_${m.id}`, title: "↩️ رد على العميل" },
+    ...(TRANSLATE ? [{ id: `adm_tr_ar_${m.id}`, title: "🌐 ترجمة للعربي" }, { id: `adm_tr_en_${m.id}`, title: "🌐 To English" }] : []),
+  ];
+  return Promise.all(OWNERS.map(async (n) => {
+    if (m.text.length <= 600) return buttons(n, `${head}\n\n${m.text}`, btns);
+    await text(n, head);
+    await text(n, m.text.slice(0, 4096));
+    return buttons(n, `الرسالة #${m.id}:`, btns);
+  }));
+}
+// ترجمة عن طريق خدمة MyMemory (بحد أقصى 500 بايت للطلب الواحد)
+async function translate(txt, to) {
+  const parts = [""];
+  for (const w of txt.split(/(?<=\s)/)) {
+    if (Buffer.byteLength(parts.at(-1) + w) > 450) parts.push("");
+    parts[parts.length - 1] += w;
   }
-  await text(from, "تمام، هيتواصل معاك أحد أعضاء فريق الدعم في أقرب وقت 🤝");
-  await notifyOwner(`💬 عميل عايز دعم: ${contactLine(from)}`);
+  const out = [];
+  for (const p of parts.filter((x) => x.trim())) {
+    const res = await fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(p)}&langpair=${encodeURIComponent("Autodetect|" + to)}`);
+    const j = await res.json();
+    if (Number(j.responseStatus) !== 200 || !j.responseData?.translatedText) throw new Error(`translate ${j.responseStatus}`);
+    out.push(j.responseData.translatedText);
+  }
+  return out.join(" ");
 }
 
 // ======================================================================
@@ -348,7 +454,7 @@ function sendRequestToOwner(b, header) {
   const taken = confirmedAt(b.date, b.hour, b.id);
   const warn2 = taken ? `\n⛔ الموعد ده متأكد بالفعل لـ #${taken.id} (${taken.name})` : "";
   return Promise.all(OWNERS.map((n) => buttons(n,
-    `${header}\n\nرقم الطلب: #${b.id}\n${bookingDetails(b)}\n${contactLine(b.phone)}${warn}${warn2}`,
+    `${header}\n\nرقم الطلب: #${b.id}\n${bookingDetails(b)}\n${b.tajweed ? "دارس تجويد: أيوه ✅\n" : ""}لغته: ${LANGS[langOf(b.phone)]}\n${contactLine(b.phone)}${warn}${warn2}`,
     [
       { id: `adm_ok_${b.id}`, title: "✅ تأكيد الحجز" },
       { id: `adm_alt_${b.id}`, title: "🔄 موعد بديل" },
@@ -359,9 +465,7 @@ function sendRequestToOwner(b, header) {
 // تأكيد الحجز: إرسال تأكيد + اللوكيشن للعميل وإبلاغ الإدارة
 async function confirmBooking(b, ownerMsg) {
   b.status = "confirmed"; b.confirmedAt = new Date().toISOString(); saveBookings();
-  await text(b.phone,
-    `✅ تم تأكيد حجزك\n\nرقم الحجز: #${b.id}\n${bookingDetails(b)}\n\n` +
-    `ياريت تكون موجود قبل الموعد بـ 10 دقايق. في انتظارك 🌙`);
+  await text(b.phone, t(b.phone, "confirmed", { id: b.id, d: detailsT(b) }));
   await sendLocation(b.phone);
   await notifyOwner(`${ownerMsg}\n#${b.id} - ${b.name} - ${dayLabel(b.date)} ${hourLabel(b.hour)}\n(اتبعت للعميل التأكيد واللوكيشن)`);
   // تنبيه بالطلبات التانية اللي على نفس الموعد
@@ -385,6 +489,33 @@ function weekReport(offset) {
 }
 
 async function handleAdmin(from, id, body, s) {
+  // رد الإدارة على رسالة عميل
+  if (s.step === "adm_reply" && body && !id) {
+    sessions.delete(from);
+    const ok = await text(s.to, `${t(s.to, "reply_head")}\n${body.slice(0, 3900)}`);
+    for (const n of OWNERS) if (n !== from) await text(n, `↩️ اترد على رسالة العميل #${s.msgId}:\n${body.slice(0, 3900)}`);
+    return text(from, ok
+      ? "✅ ردك اتبعت للعميل.\n(لو عدّى 24 ساعة على آخر رسالة منه، واتساب ممكن مايوصّلوش)"
+      : "⚠️ مقدرتش أبعت الرد للعميل، جرّب تاني.");
+  }
+  if (id?.startsWith("adm_rep_")) {
+    const m = findMessage(id.slice(8));
+    if (!m) return text(from, "الرسالة دي مبقتش موجودة.");
+    setSession(from, { step: "adm_reply", to: m.from, msgId: m.id });
+    return text(from, `✍️ اكتب ردك على الرسالة #${m.id} وهيوصل للعميل من رقم الاستوديو.\n(أو اكتب: ادمن للإلغاء)`);
+  }
+  const tr = /^adm_tr_(ar|en)_(\d+)$/.exec(id || "");
+  if (tr) {
+    const m = findMessage(tr[2]);
+    if (!m) return text(from, "الرسالة دي مبقتش موجودة.");
+    if (!TRANSLATE) return text(from, "الترجمة مقفولة دلوقتي.");
+    try { return await text(from, `🌐 ترجمة الرسالة #${m.id}:\n\n${(await translate(m.text, tr[1])).slice(0, 4000)}`); }
+    catch (e) {
+      console.error(e.message);
+      return text(from, "⚠️ مقدرتش أترجم الرسالة دي. ممكن تكون مكتوبة بنفس اللغة، أو حد الترجمة اليومي خلص.");
+    }
+  }
+
   // اختصارات بالكتابة
   if (body === "طلبات") id = "adm_pending";
   if (body === "الأسبوع" || body === "الاسبوع") id = "adm_week0";
@@ -437,9 +568,7 @@ async function handleAdmin(from, id, body, s) {
     const b = findBooking(id.slice(7));
     if (!b || !["pending", "alt_proposed"].includes(b.status)) return text(from, "الطلب ده اتعامل معاه بالفعل.");
     b.status = "rejected"; saveBookings();
-    await text(b.phone,
-      `نعتذر منك 🙏 مقدرناش نأكد طلب الحجز #${b.id} (${dayLabel(b.date)} - ${hourLabel(b.hour)}).\n` +
-      `تقدر تختار موعد تاني من القائمة، أو اكتب: دعم وهنتواصل معاك.`);
+    await text(b.phone, t(b.phone, "reject", { id: b.id, d: slotT(b.phone, b.date, b.hour) }));
     return text(from, `❌ تم رفض الطلب #${b.id} وإبلاغ العميل.`);
   }
 
@@ -464,9 +593,8 @@ async function handleAdmin(from, id, body, s) {
     if (confirmedAt(s.date, hour) || isPast(s.date, hour)) return text(from, "الموعد ده مبقاش متاح، ابدأ تاني من «طلبات».");
     b.alt = { date: s.date, hour }; b.status = "alt_proposed"; saveBookings();
     const ok = await buttons(b.phone,
-      `🔄 بخصوص طلب الحجز #${b.id}\nالموعد اللي اخترته (${dayLabel(b.date)} - ${hourLabel(b.hour)}) مش متاح للأسف.\n\n` +
-      `نقترح عليك:\n📅 ${dayLabel(s.date)}\n🕐 ${hourLabel(hour)}\n\nيناسبك؟`,
-      [{ id: `cus_acc_${b.id}`, title: "✅ موافق" }, { id: `cus_dec_${b.id}`, title: "❌ مش مناسب" }]);
+      t(b.phone, "alt", { id: b.id, old: slotT(b.phone, b.date, b.hour), new: `📅 ${dayIn(langOf(b.phone), s.date)}\n🕐 ${hourIn(langOf(b.phone), hour)}` }),
+      [{ id: `cus_acc_${b.id}`, title: `✅ ${t(b.phone, "accept")}`.slice(0, 20) }, { id: `cus_dec_${b.id}`, title: `❌ ${t(b.phone, "decline")}`.slice(0, 20) }]);
     return text(from, ok
       ? `📤 اتبعت للعميل الموعد البديل: ${dayLabel(s.date)} ${hourLabel(hour)}\nهيوصلك إشعار لما يرد.`
       : `⚠️ مقدرتش أبعت للعميل (غالباً عدّى 24 ساعة على آخر رسالة منه). كلمه مباشرة:\n${contactLine(b.phone)}`);
@@ -491,15 +619,19 @@ async function handle(from, msg) {
     const handled = await handleAdmin(from, id, body, s);
     if (handled !== null) return;
     // المالك بيجرب قائمة العملاء: يكمّل عادي، ولو رسالة مش مفهومة تظهر له لوحة الإدارة
-    const inCustomerFlow = id || ["day", "hour", "name", "service"].includes(s.step);
+    const inCustomerFlow = id || ["day", "hour", "name", "service", "tajweed", "msg"].includes(s.step);
     if (!inCustomerFlow && !MENU_WORDS.includes(body.toLowerCase())) return adminMenu(from);
   }
 
   // أزرار الإدارة ممنوعة على غير المالك
   if (!isOwner(from) && (id?.startsWith("adm_") || id?.startsWith("alt"))) return menu(from);
 
+  if (id?.startsWith("lang_") && Object.hasOwn(LANGS, id.slice(5))) { setLang(from, id.slice(5)); sessions.delete(from); return menu(from); }
+  if (LANG_WORDS.includes(body.toLowerCase())) { sessions.delete(from); return askLang(from); }
+  if (!isOwner(from) && !langs[from] && !id && s.step === "idle") return askLang(from); // أول مرة: يختار اللغة
+
   if (id === "back" || MENU_WORDS.includes(body.toLowerCase())) { sessions.delete(from); return menu(from); }
-  if (body === "دعم") return handleSupport(from);
+  if (["دعم", "support"].includes(body.toLowerCase())) return handleSupport(from);
 
   return handleCustomer(from, id, body, s);
 }
@@ -548,9 +680,10 @@ app.post("/webhook", (req, res) => {
       for (const msg of change.value?.messages || []) {
         if (seen.has(msg.id)) continue;
         seen.set(msg.id, Date.now());
-        markRead(msg.id);
+        markRead(msg.id, change.value.metadata?.phone_number_id);
         const from = msg.from || msg.from_user_id;
         if (!from) { console.error("رسالة من غير مرسل"); continue; }
+        setRoute(from, change.value.metadata?.phone_number_id);
         enqueue(from, () => handle(from, msg));
       }
     }
@@ -566,15 +699,16 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 <h1>سياسة الخصوصية - ${STUDIO}</h1>
 <p>السياسة دي بتوضح بياناتك بتتستخدم إزاي لما تكلم بوت الواتساب الخاص بـ${STUDIO}.</p>
 <h2>البيانات اللي بنجمعها</h2>
-<p>رقم الواتساب، والاسم اللي بتكتبه، وتفاصيل الحجز (الخدمة واليوم والساعة وحالة الطلب). الرسائل اللي بتبعتها بتتعالج عشان البوت يرد عليك.</p>
+<p>رقم الواتساب، والاسم اللي بتكتبه، وتفاصيل الحجز (الخدمة واليوم والساعة وحالة الطلب وإجابتك عن شرط التجويد)، واللغة اللي اخترتها، والرسائل اللي بتبعتها للإدارة. باقي الرسائل بتتعالج عشان البوت يرد عليك.</p>
 <h2>بنستخدمها في إيه</h2>
 <p>الرد عليك، وتنظيم حجوزات التسجيل وتأكيدها، وتوصيل طلبك لإدارة الاستوديو والدعم.</p>
 <h2>مين بيعالج البيانات</h2>
-<p>الرسائل بتعدّي على منصة واتساب للأعمال من Meta، وبيانات الحجز بتتحفظ على خوادم Render، وبتوصل لإدارة الاستوديو.</p>
+<p>الرسائل بتعدّي على منصة واتساب للأعمال من Meta، وبيانات الحجز بتتحفظ على خوادم Render، وبتوصل لإدارة الاستوديو.${TRANSLATE ? " ولو الإدارة طلبت ترجمة رسالتك، نصها بيتبعت لخدمة الترجمة MyMemory." : ""}</p>
 <h2>حذف بياناتك</h2>
 <p>اكتب «دعم» للبوت على الواتساب واطلب من فريق الاستوديو حذف بياناتك.</p>
 </body></html>`;
 app.get("/privacy", (_req, res) => res.type("html").send(PRIVACY_HTML));
 
+app.get("/building.jpg", (_req, res) => fs.existsSync(PHOTO_FILE) ? res.sendFile(PHOTO_FILE) : res.sendStatus(404));
 app.get("/", (_req, res) => res.send("Bot is running ✅"));
 app.listen(process.env.PORT || 3000, () => console.log("Bot running"));
