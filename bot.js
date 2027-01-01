@@ -17,6 +17,7 @@ for (const [k, v] of Object.entries({ TOKEN, PHONE_ID, VERIFY_TOKEN, OWNER_NUMBE
 }
 const { LANGS, T } = require("./lang.js");
 const apiFor = (phoneId) => `https://graph.facebook.com/v27.0/${phoneId}/messages`;
+const BROADCAST_TEMPLATE = process.env.BROADCAST_TEMPLATE || ""; // قالب ميتا المعتمد للرسايل بعد 24 ساعة
 const TRANSLATE = process.env.TRANSLATE === "on"; // زرار ترجمة رسايل العملاء للإدارة
 
 // ====== عدّل هنا ======
@@ -220,7 +221,84 @@ const askLang = (to) =>
   list(to, "🌐 اختار اللغة اللي تحب نكلمك بيها\nPlease choose your language", "اللغة | Language", "Languages",
     Object.entries(LANGS).map(([k, name]) => ({ id: `lang_${k}`, title: name })));
 
-const menu = (to) =>
+// ---------- العملاء والاشتراك في الرسايل ووضع الإجازة ----------
+const XK = ["ask", "yes", "no", "ok", "stopped", "holiday", "maint", "msg"];
+const XT = {
+  ar: ["📢 تحب نبعتلك أخبار الاستوديو وعروضه ومواعيد التسجيل على الواتساب؟\n(تقدر توقفها في أي وقت بكلمة: إيقاف)", "أيوه، ابعتولي", "لأ، شكراً", "✅ تمام، هنبعتلك الجديد. لإيقاف الرسايل اكتب: إيقاف", "✅ تمام، مش هنبعتلك رسايل أخبار أو عروض. للاشتراك تاني اكتب: اشتراك", "🏖️ الاستوديو في إجازة حالياً ومش بنستقبل حجوزات جديدة.\nهنرجع قريب إن شاء الله 🌙", "🛠️ الاستوديو في فترة صيانة حالياً ومش بنستقبل حجوزات جديدة.\nهنرجع قريب إن شاء الله 🌙", "رسالة للإدارة"],
+  en: ["📢 Would you like to get studio news, offers and recording dates on WhatsApp?\n(You can stop any time by typing: stop)", "Yes, please", "No, thanks", "✅ Great, we'll keep you posted. To stop, type: stop", "✅ Done, we won't send you news or offers. To subscribe again, type: subscribe", "🏖️ The studio is on holiday and isn't taking new bookings right now.\nWe'll be back soon, in sha Allah 🌙", "🛠️ The studio is under maintenance and isn't taking new bookings right now.\nWe'll be back soon, in sha Allah 🌙", "Message us"],
+  fr: ["📢 Souhaitez-vous recevoir les nouvelles, offres et dates d'enregistrement du studio sur WhatsApp ?\n(Pour arrêter à tout moment, écrivez : stop)", "Oui", "Non, merci", "✅ Parfait, nous vous tiendrons informé. Pour arrêter, écrivez : stop", "✅ C'est fait, vous ne recevrez plus de nouvelles ni d'offres. Pour vous réabonner, écrivez : subscribe", "🏖️ Le studio est en congé et ne prend pas de nouvelles réservations pour le moment.\nNous revenons bientôt, in cha Allah 🌙", "🛠️ Le studio est en maintenance et ne prend pas de nouvelles réservations pour le moment.\nNous revenons bientôt, in cha Allah 🌙", "Nous écrire"],
+  es: ["📢 ¿Quieres recibir noticias, ofertas y fechas de grabación del estudio por WhatsApp?\n(Puedes parar cuando quieras escribiendo: stop)", "Sí, por favor", "No, gracias", "✅ Perfecto, te mantendremos al día. Para parar, escribe: stop", "✅ Listo, no te enviaremos noticias ni ofertas. Para suscribirte de nuevo, escribe: subscribe", "🏖️ El estudio está de vacaciones y ahora no acepta nuevas reservas.\nVolveremos pronto, in sha Allah 🌙", "🛠️ El estudio está en mantenimiento y ahora no acepta nuevas reservas.\nVolveremos pronto, in sha Allah 🌙", "Escríbenos"],
+  de: ["📢 Möchtest du Neuigkeiten, Angebote und Aufnahmetermine des Studios per WhatsApp bekommen?\n(Jederzeit beenden mit: stop)", "Ja, gerne", "Nein, danke", "✅ Super, wir halten dich auf dem Laufenden. Zum Beenden schreibe: stop", "✅ Erledigt, du bekommst keine Neuigkeiten oder Angebote mehr. Zum erneuten Abonnieren schreibe: subscribe", "🏖️ Das Studio hat gerade Urlaub und nimmt keine neuen Buchungen an.\nWir sind bald zurück, in scha Allah 🌙", "🛠️ Das Studio wird gerade gewartet und nimmt keine neuen Buchungen an.\nWir sind bald zurück, in scha Allah 🌙", "Schreib uns"],
+  tr: ["📢 Stüdyo haberlerini, tekliflerini ve kayıt tarihlerini WhatsApp'tan almak ister misiniz?\n(İstediğiniz zaman durdurmak için yazın: stop)", "Evet, isterim", "Hayır, sağ olun", "✅ Harika, sizi haberdar edeceğiz. Durdurmak için yazın: stop", "✅ Tamam, size haber veya teklif göndermeyeceğiz. Yeniden abone olmak için yazın: subscribe", "🏖️ Stüdyomuz şu anda tatilde ve yeni randevu almıyor.\nYakında döneceğiz inşallah 🌙", "🛠️ Stüdyomuz şu anda bakımda ve yeni randevu almıyor.\nYakında döneceğiz inşallah 🌙", "Bize yazın"],
+  ur: ["📢 کیا آپ واٹس ایپ پر اسٹوڈیو کی خبریں، پیشکشیں اور ریکارڈنگ کی تاریخیں حاصل کرنا چاہتے ہیں؟\n(کسی بھی وقت بند کرنے کے لیے لکھیں: stop)", "جی ہاں", "نہیں، شکریہ", "✅ بہت خوب، ہم آپ کو باخبر رکھیں گے۔ بند کرنے کے لیے لکھیں: stop", "✅ ٹھیک ہے، ہم آپ کو خبریں یا پیشکشیں نہیں بھیجیں گے۔ دوبارہ سبسکرائب کرنے کے لیے لکھیں: subscribe", "🏖️ اسٹوڈیو میں فی الحال چھٹی ہے اور نئی بکنگ نہیں لی جا رہی۔\nہم ان شاء اللہ جلد واپس آئیں گے 🌙", "🛠️ اسٹوڈیو میں فی الحال مرمت جاری ہے اور نئی بکنگ نہیں لی جا رہی۔\nہم ان شاء اللہ جلد واپس آئیں گے 🌙", "ہمیں لکھیں"],
+  id: ["📢 Apakah Anda ingin menerima kabar, penawaran, dan jadwal rekaman studio lewat WhatsApp?\n(Bisa dihentikan kapan saja dengan mengetik: stop)", "Ya, mau", "Tidak, terima kasih", "✅ Baik, kami akan mengabari Anda. Untuk berhenti, ketik: stop", "✅ Selesai, kami tidak akan mengirim kabar atau penawaran. Untuk berlangganan lagi, ketik: subscribe", "🏖️ Studio sedang libur dan belum menerima pesanan baru.\nKami segera kembali, insya Allah 🌙", "🛠️ Studio sedang dalam perawatan dan belum menerima pesanan baru.\nKami segera kembali, insya Allah 🌙", "Kirim pesan"],
+  ms: ["📢 Adakah anda ingin menerima berita, tawaran dan tarikh rakaman studio melalui WhatsApp?\n(Boleh dihentikan bila-bila masa dengan menaip: stop)", "Ya, mahu", "Tidak, terima kasih", "✅ Baik, kami akan maklumkan kepada anda. Untuk berhenti, taip: stop", "✅ Selesai, kami tidak akan menghantar berita atau tawaran. Untuk melanggan semula, taip: subscribe", "🏖️ Studio sedang bercuti dan tidak menerima tempahan baharu buat masa ini.\nKami akan kembali tidak lama lagi, insya-Allah 🌙", "🛠️ Studio sedang diselenggara dan tidak menerima tempahan baharu buat masa ini.\nKami akan kembali tidak lama lagi, insya-Allah 🌙", "Hantar mesej"],
+  ru: ["📢 Хотите получать новости, предложения и даты записи студии в WhatsApp?\n(Отключить можно в любой момент, написав: stop)", "Да, хочу", "Нет, спасибо", "✅ Отлично, будем держать вас в курсе. Чтобы отключить, напишите: stop", "✅ Готово, мы не будем присылать новости и предложения. Чтобы подписаться снова, напишите: subscribe", "🏖️ Студия сейчас на каникулах и не принимает новые записи.\nСкоро вернёмся, иншааллах 🌙", "🛠️ В студии сейчас технические работы, новые записи не принимаются.\nСкоро вернёмся, иншааллах 🌙", "Написать нам"],
+};
+const x = (to, key) => XT[langOf(to)][XK.indexOf(key)];
+const STOP_WORDS = ["إيقاف", "ايقاف", "stop", "unsubscribe"];
+const SUB_WORDS = ["اشتراك", "subscribe"];
+
+// كل عميل كلّم البوت: { name, last: آخر رسالة منه, opt: موافق على الرسايل, asked: اتسأل }
+const clients = load("clients", {});
+function touchClient(id) {
+  clients[id] = { ...clients[id], last: Date.now() };
+  store("clients", clients);
+}
+function setOpt(id, opt) {
+  clients[id] = { ...clients[id], opt, asked: true, optAt: Date.now() };
+  store("clients", clients);
+}
+const inWindow = (id) => Date.now() - (clients[id]?.last || 0) < 23.5 * 3600 * 1000;
+const askOpt = (to) => buttons(to, x(to, "ask"), [
+  { id: "opt_yes", title: `✅ ${x(to, "yes")}`.slice(0, 20) },
+  { id: "opt_no", title: x(to, "no").slice(0, 20) },
+]);
+
+// وضع الإجازة/الصيانة: null = شغّال
+let closed = load("closed", null);
+const CLOSED_LABEL = { holiday: "إجازة", maint: "صيانة", custom: "رسالة خاصة" };
+function setClosed(val) { closed = val; store("closed", closed); }
+const sendClosed = (to) => buttons(to, closed.type === "custom" ? closed.text : x(to, closed.type), [
+  { id: "support", title: `💬 ${x(to, "msg")}`.slice(0, 20) },
+  { id: "my_booking", title: `🗂️ ${t(to, "m_my")}`.slice(0, 20) },
+]);
+
+// رسالة جماعية
+const upcomingClients = () => [...new Set(bookings.filter((b) => b.status === "confirmed" && !isPast(b.date, b.hour)).map((b) => b.phone))];
+const audience = (kind) => (kind === "subs" ? Object.keys(clients).filter((id) => clients[id].opt === true) : upcomingClients())
+  .filter((id) => !isOwner(id));
+const AUDIENCE_LABEL = { subs: "المشتركين في الرسايل", booked: "أصحاب الحجوزات القادمة" };
+const reachable = (id) => inWindow(id) || Boolean(BROADCAST_TEMPLATE);
+async function broadcast(kind, msg) {
+  const res = { ok: 0, failed: 0, late: 0 };
+  for (const id of audience(kind)) {
+    let ok;
+    if (inWindow(id)) {
+      const foot = kind === "subs" ? "\n\n(لإيقاف الرسايل اكتب: إيقاف | To stop, type: stop)" : "";
+      ok = await text(id, `📢 ${STUDIO}\n\n${msg}${foot}`);
+    } else if (BROADCAST_TEMPLATE) {
+      const param = msg.replace(/\s*\n+\s*/g, " - ").replace(/\s{2,}/g, " ").trim(); // القوالب مابتقبلش سطور جديدة
+      ok = await send({ to: id, type: "template", template: {
+        name: BROADCAST_TEMPLATE, language: { code: langOf(id) === "ar" ? "ar" : "en" },
+        components: [{ type: "body", parameters: [{ type: "text", text: param }] }],
+      } });
+    } else { res.late++; continue; }
+    if (ok) res.ok++; else res.failed++;
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  return res;
+}
+
+async function menu(to) {
+  if (closed && !isOwner(to)) return sendClosed(to);
+  await menuList(to);
+  if (!isOwner(to) && !clients[to]?.asked) {
+    clients[to] = { ...clients[to], asked: true }; store("clients", clients);
+    return askOpt(to);
+  }
+}
+const menuList = (to) =>
   list(to, t(to, "hello"), t(to, "pick"), t(to, "back"), [
     ...serviceRows(to),
     row(to, "📅", "book", "m_book"),
@@ -443,7 +521,10 @@ const adminMenu = (to) => {
     { id: "adm_week0", title: "📅 الأسبوع الحالي", description: "الحجوزات المؤكدة (السبت ← الجمعة)" },
     { id: "adm_week1", title: "🗓️ الأسبوع القادم", description: "الحجوزات المؤكدة (السبت ← الجمعة)" },
     { id: "adm_alts", title: "🔄 مواعيد بديلة معلّقة", description: "مستنية رد العميل" },
-    { id: "adm_customer", title: "👤 قائمة العملاء", description: "تجربة البوت كعميل" },
+    { id: "adm_bc", title: "📢 رسالة لكل العملاء", description: "إعلان أو عرض أو تنبيه مرة واحدة" },
+    { id: "adm_status", title: "🚦 حالة الاستوديو", description: closed ? `🔴 مقفول: ${CLOSED_LABEL[closed.type]}` : "🟢 شغّال" },
+    { id: "adm_clients", title: "👥 أرقام العملاء", description: `${Object.keys(clients).length} عميل محفوظ` },
+    { id: "adm_customer", title: "👤 تجربة كعميل", description: "يعرضلك قائمة العملاء" },
   ]);
 };
 
@@ -489,6 +570,74 @@ function weekReport(offset) {
 }
 
 async function handleAdmin(from, id, body, s) {
+  // ---- حالة الاستوديو (إجازة / صيانة)
+  const closeStudio = async (type, txt) => {
+    setClosed({ type, text: txt, at: new Date().toISOString() });
+    for (const n of OWNERS) if (n !== from) await text(n, `🔴 الاستوديو اتقفل (${CLOSED_LABEL[type]}) من رقم إدارة تاني.`);
+    const n = upcomingClients().length;
+    return text(from, `🔴 تم. أي عميل يكلم البوت هتوصله رسالة «${CLOSED_LABEL[type]}»، والحجوزات الجديدة وقفت.${n ? `\n\n⚠️ فيه ${n} عميل عنده حجز قادم مؤكد ولسه قايم. تقدر تبلّغهم من «رسالة لكل العملاء».` : ""}\n\nعشان تفتح تاني: ادمن ← حالة الاستوديو`);
+  };
+  if (s.step === "adm_close_text" && body && !id) { sessions.delete(from); return closeStudio("custom", body.slice(0, 900)); }
+  if (id === "adm_status") return list(from, closed
+    ? `🔴 الاستوديو مقفول دلوقتي (${CLOSED_LABEL[closed.type]})`
+    : "🟢 الاستوديو شغّال دلوقتي.\nلو اخترت إجازة أو صيانة، العملاء هتوصلهم رسالة إننا مش شغالين.", "اختر", "حالة الاستوديو", [
+    ...(closed ? [{ id: "adm_open", title: "🟢 افتح الاستوديو" }] : []),
+    { id: "adm_close_holiday", title: "🏖️ إجازة" },
+    { id: "adm_close_maint", title: "🛠️ صيانة" },
+    { id: "adm_close_custom", title: "✍️ رسالة من عندك", description: "تكتب السبب بنفسك" },
+    { id: "adm_home", title: "↩️ لوحة الإدارة" },
+  ]);
+  if (id === "adm_open") {
+    setClosed(null);
+    for (const n of OWNERS) if (n !== from) await text(n, "🟢 الاستوديو اتفتح من رقم إدارة تاني.");
+    return text(from, "🟢 الاستوديو اتفتح، والحجز رجع يشتغل للعملاء.");
+  }
+  if (id === "adm_close_holiday" || id === "adm_close_maint") return closeStudio(id.slice(10));
+  if (id === "adm_close_custom") {
+    setSession(from, { step: "adm_close_text" });
+    return text(from, "✍️ اكتب الرسالة اللي توصل للعملاء والاستوديو مقفول.\n(أو اكتب: ادمن للإلغاء)");
+  }
+
+  // ---- رسالة لكل العملاء
+  if (id === "adm_bc") {
+    const d = (k) => { const a = audience(k); return `${a.length} عميل، ${a.filter(reachable).length} متاح دلوقتي`; };
+    return list(from, "📢 تبعت لمين؟\n\n• المشتركين: وافقوا يستلموا أخبار وعروض\n• أصحاب الحجوزات: لتنبيه يخص موعدهم بس", "اختر", "رسالة جماعية", [
+      { id: "adm_bc_subs", title: "📢 المشتركين", description: d("subs") },
+      { id: "adm_bc_booked", title: "📅 حجوزات قادمة", description: d("booked") },
+      { id: "adm_home", title: "↩️ لوحة الإدارة" },
+    ]);
+  }
+  if (id === "adm_bc_subs" || id === "adm_bc_booked") {
+    const kind = id.slice(7);
+    if (!audience(kind).length) return text(from, kind === "subs" ? "لسه مفيش عملاء وافقوا يستلموا رسايل. كل عميل بيتسأل أول ما يكلم البوت." : "مفيش حجوزات قادمة مؤكدة.");
+    setSession(from, { step: "adm_bc_text", kind });
+    return text(from, "✍️ اكتب الرسالة (بحد أقصى 700 حرف)، وهتشوفها قبل ما تتبعت.\n(أو اكتب: ادمن للإلغاء)");
+  }
+  if (s.step === "adm_bc_text" && body && !id) {
+    if (body.length > 700) return text(from, `الرسالة طويلة (${body.length} حرف). خليها 700 حرف أو أقل وابعتها تاني.`);
+    setSession(from, { step: "adm_bc_ok", kind: s.kind, msg: body });
+    const a = audience(s.kind), can = a.filter(reachable).length;
+    return buttons(from, `👀 مراجعة قبل الإرسال\nهتتبعت لـ: ${can} من ${a.length} (${AUDIENCE_LABEL[s.kind]})${can < a.length ? `\n⚠️ ${a.length - can} عدّى على آخر رسالة منهم 24 ساعة، ومش هتوصلهم` : ""}\n\n${body}`, [
+      { id: "adm_bc_go", title: "📤 إرسال" }, { id: "adm_bc_no", title: "❌ إلغاء" },
+    ]);
+  }
+  if (id === "adm_bc_no") { sessions.delete(from); return text(from, "❌ اتلغت، ومفيش حاجة اتبعتت."); }
+  if (id === "adm_bc_go") {
+    if (s.step !== "adm_bc_ok") return text(from, "الرسالة دي اتبعتت أو انتهت. ابدأ من «رسالة لكل العملاء».");
+    sessions.delete(from);
+    await text(from, "⏳ جاري الإرسال...");
+    const res = await broadcast(s.kind, s.msg);
+    return text(from, `✅ خلص الإرسال\nاتبعتت: ${res.ok}${res.failed ? `\nفشلت: ${res.failed}` : ""}${res.late ? `\nماتبعتتش (عدّى 24 ساعة): ${res.late}` : ""}`);
+  }
+
+  // ---- أرقام العملاء
+  if (id === "adm_clients") {
+    const all = Object.entries(clients).filter(([k]) => !isOwner(k)).sort((a, b) => (b[1].last || 0) - (a[1].last || 0));
+    if (!all.length) return text(from, "لسه مفيش عملاء محفوظين.");
+    const lines = all.slice(0, 50).map(([k, c]) => `${c.opt === true ? "📢" : "▫️"} ${(c.name || "بدون اسم").slice(0, 30)} - ${hasNumber(k) ? "+" + k : "رقم مخفي"}`);
+    return text(from, `👥 العملاء المحفوظين: ${all.length}\n📢 موافقين على الرسايل: ${all.filter(([, c]) => c.opt === true).length}\n\n${lines.join("\n")}${all.length > 50 ? "\n\n(ده آخر 50 عميل)" : ""}`);
+  }
+
   // رد الإدارة على رسالة عميل
   if (s.step === "adm_reply" && body && !id) {
     sessions.delete(from);
@@ -608,6 +757,7 @@ async function handleAdmin(from, id, body, s) {
 //                               التوجيه
 // ======================================================================
 async function handle(from, msg) {
+  if (!isOwner(from)) touchClient(from);
   const s = getSession(from);
   const id = msg.type === "interactive"
     ? (msg.interactive?.list_reply || msg.interactive?.button_reply)?.id || null
@@ -629,6 +779,16 @@ async function handle(from, msg) {
   if (id?.startsWith("lang_") && Object.hasOwn(LANGS, id.slice(5))) { setLang(from, id.slice(5)); sessions.delete(from); return menu(from); }
   if (LANG_WORDS.includes(body.toLowerCase())) { sessions.delete(from); return askLang(from); }
   if (!isOwner(from) && !langs[from] && !id && s.step === "idle") return askLang(from); // أول مرة: يختار اللغة
+
+  const word = body.toLowerCase();
+  if (id === "opt_yes" || SUB_WORDS.includes(word)) { setOpt(from, true); return text(from, x(from, "ok")); }
+  if (id === "opt_no" || STOP_WORDS.includes(word)) { setOpt(from, false); return text(from, x(from, "stopped")); }
+
+  // الاستوديو مقفول: نسيب بس رسالة للإدارة وحجوزاتي والرد على موعد بديل
+  if (closed && !isOwner(from) && !(s.step === "msg" && !id) && !/^(support$|my_booking$|cus_)/.test(id || "") && !["دعم", "support"].includes(word)) {
+    sessions.delete(from);
+    return sendClosed(from);
+  }
 
   if (id === "back" || MENU_WORDS.includes(body.toLowerCase())) { sessions.delete(from); return menu(from); }
   if (["دعم", "support"].includes(body.toLowerCase())) return handleSupport(from);
@@ -676,7 +836,11 @@ app.post("/webhook", (req, res) => {
         console.error(`delivery failed: ****${String(st.recipient_id || "").slice(-4)} code=${e.code} ${e.title || ""}`);
       }
       for (const c of change.value?.contacts || [])
+      {
         if (c.user_id && c.profile?.username) usernames.set(c.user_id, c.profile.username);
+        const cid = c.wa_id || c.user_id;
+        if (cid && c.profile?.name && !isOwner(cid) && change.value?.messages) clients[cid] = { ...clients[cid], name: c.profile.name };
+      }
       for (const msg of change.value?.messages || []) {
         if (seen.has(msg.id)) continue;
         seen.set(msg.id, Date.now());
@@ -704,6 +868,8 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 <p>الرد عليك، وتنظيم حجوزات التسجيل وتأكيدها، وتوصيل طلبك لإدارة الاستوديو والدعم.</p>
 <h2>مين بيعالج البيانات</h2>
 <p>الرسائل بتعدّي على منصة واتساب للأعمال من Meta، وبيانات الحجز بتتحفظ على خوادم Render، وبتوصل لإدارة الاستوديو.${TRANSLATE ? " ولو الإدارة طلبت ترجمة رسالتك، نصها بيتبعت لخدمة الترجمة MyMemory." : ""}</p>
+<h2>رسايل الأخبار والعروض</h2>
+<p>بنحفظ رقمك واسمك على واتساب وتاريخ آخر رسالة منك. مش هنبعتلك أخبار أو عروض غير لو وافقت، وتقدر توقفها في أي وقت بكلمة «إيقاف».</p>
 <h2>حذف بياناتك</h2>
 <p>اكتب «دعم» للبوت على الواتساب واطلب من فريق الاستوديو حذف بياناتك.</p>
 </body></html>`;
