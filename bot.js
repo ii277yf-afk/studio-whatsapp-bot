@@ -1,6 +1,6 @@
 // بوت واتساب - استوديو أرح قلبك (نسخة 3: تأكيد الحجز من الإدارة + حجوزات الأسبوع)
 // التشغيل: npm i express  ثم  node bot.js   (Node 18 أو أحدث)
-// المتغيرات المطلوبة: TOKEN, PHONE_ID, VERIFY_TOKEN, OWNER_NUMBER (بصيغة 20xxxxxxxxxx)
+// المتغيرات المطلوبة: TOKEN, PHONE_ID, VERIFY_TOKEN, OWNER_NUMBER (بصيغة 20xxxxxxxxxx، ولأكتر من رقم افصل بينهم بفاصلة)
 // اختيارية: APP_SECRET (للتحقق من إن الطلبات جاية من ميتا), PORT
 //
 // لوحة الإدارة: من رقم OWNER_NUMBER ابعت للبوت "ادمن" (أو أي رسالة)
@@ -46,7 +46,14 @@ const SESSION_TTL = 30 * 60 * 1000;   // الجلسة تنتهي بعد 30 دق�
 
 const AR_DAYS = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
 const hourLabel = (h) => `${h > 12 ? h - 12 : h}:00 ${h >= 12 ? "مساءً" : "صباحاً"}`;
-const isOwner = (phone) => phone === OWNER_NUMBER;
+const OWNERS = OWNER_NUMBER.split(/[,،\s]+/).map((n) => n.replace(/\D/g, "")).filter(Boolean);
+const isOwner = (phone) => OWNERS.includes(phone);
+// العميل اللي عامل اسم مستخدم ممكن ميتا تبعت معرّفه بدل رقمه
+const hasNumber = (id) => /^\d+$/.test(id);
+const usernames = new Map(); // معرّف العميل -> اسم المستخدم
+const contactLine = (id) => hasNumber(id)
+  ? `الرقم: ${id}\nhttps://wa.me/${id}`
+  : `الرقم مخفي${usernames.has(id) ? ` (اسم المستخدم: @${usernames.get(id)})` : ""}`;
 
 // ---------- التاريخ والوقت بتوقيت مصر ----------
 function nowInTZ() {
@@ -121,7 +128,8 @@ const setSession = (from, s) => sessions.set(from, { ...s, t: Date.now() });
 setInterval(() => { for (const [k, s] of sessions) if (Date.now() - s.t > SESSION_TTL) sessions.delete(k); }, 10 * 60 * 1000);
 
 // ---------- الإرسال ----------
-async function send(payload) {
+async function send({ to, ...payload }) {
+  if (to) payload = { ...(hasNumber(to) ? { to } : { recipient: to }), ...payload };
   try {
     const r = await fetch(API, {
       method: "POST",
@@ -150,7 +158,7 @@ const buttons = (to, body, btns) =>
 const markRead = (id) => send({ status: "read", message_id: id });
 
 async function notifyOwner(msg) {
-  const ok = await text(OWNER_NUMBER, msg);
+  const ok = (await Promise.all(OWNERS.map((n) => text(n, msg)))).some(Boolean);
   if (!ok) console.warn("⚠️ مقدرتش أبعت للمالك. ابعت أي رسالة للبوت من رقم المالك (نافذة الـ 24 ساعة).");
   return ok;
 }
@@ -197,6 +205,13 @@ async function askHour(to, date, prefix = "hour_") {
 }
 
 async function handleCustomer(from, id, body, s) {
+  // عميل رقمه مخفي كتب بياناته للدعم
+  if (s.step === "support_contact" && body) {
+    sessions.delete(from);
+    await text(from, "تمام، هيتواصل معاك أحد أعضاء فريق الدعم في أقرب وقت 🤝");
+    return notifyOwner(`💬 عميل عايز دعم\nبياناته: ${body.slice(0, 200)}\n${contactLine(from)}`);
+  }
+
   // الاسم (آخر خطوة في الحجز) ← الطلب يروح للإدارة
   if (s.step === "name") {
     if (!body) return text(from, "من فضلك اكتب اسمك كتابة ✍️ (أو اكتب: قائمة للإلغاء)");
@@ -237,7 +252,7 @@ async function handleCustomer(from, id, body, s) {
     const dup = bookings.find((b) => b.phone === from && b.date === s.date && b.hour === hour && ["pending", "confirmed"].includes(b.status));
     if (dup) { sessions.delete(from); return text(from, `عندك طلب بالفعل على نفس الموعد (#${dup.id}) - ${STATUS_LABEL[dup.status]}\nاكتب: قائمة`); }
     setSession(from, { ...s, step: "name", hour });
-    return text(from, "تمام 👌 اكتب اسمك لإرسال طلب الحجز:");
+    return text(from, hasNumber(from) ? "تمام 👌 اكتب اسمك لإرسال طلب الحجز:" : "تمام 👌 اكتب اسمك ورقم موبايلك في رسالة واحدة لإرسال طلب الحجز:");
   }
 
   // رد العميل على موعد بديل اقترحته الإدارة
@@ -247,7 +262,7 @@ async function handleCustomer(from, id, body, s) {
     if (id.startsWith("cus_dec_")) {
       b.status = "rejected"; b.note = "العميل رفض الموعد البديل"; saveBookings();
       await text(from, "تمام، تم إلغاء الطلب 🙏\nتقدر تحجز موعد تاني يناسبك من القائمة، أو اكتب: دعم");
-      return notifyOwner(`❌ العميل رفض الموعد البديل\nطلب #${b.id}\n${bookingDetails({ ...b, ...b.alt })}\nالرقم: ${b.phone}`);
+      return notifyOwner(`❌ العميل رفض الموعد البديل\nطلب #${b.id}\n${bookingDetails({ ...b, ...b.alt })}\n${contactLine(b.phone)}`);
     }
     // موافقة ← نتحقق إن الموعد لسه فاضي ثم نأكد
     const { date, hour } = b.alt;
@@ -304,8 +319,12 @@ async function handleCustomer(from, id, body, s) {
 }
 
 async function handleSupport(from) {
+  if (!hasNumber(from)) {
+    setSession(from, { step: "support_contact" });
+    return text(from, "عشان فريق الدعم يقدر يكلمك، اكتب اسمك ورقم موبايلك في رسالة واحدة 📱\n(أو اكتب: قائمة للإلغاء)");
+  }
   await text(from, "تمام، هيتواصل معاك أحد أعضاء فريق الدعم في أقرب وقت 🤝");
-  await notifyOwner(`💬 عميل عايز دعم: ${from}\nhttps://wa.me/${from}`);
+  await notifyOwner(`💬 عميل عايز دعم: ${contactLine(from)}`);
 }
 
 // ======================================================================
@@ -328,13 +347,13 @@ function sendRequestToOwner(b, header) {
   const warn = sameSlot.length ? `\n\n⚠️ فيه ${sameSlot.length} طلب تاني على نفس الموعد: ${sameSlot.map((x) => "#" + x.id).join("، ")}` : "";
   const taken = confirmedAt(b.date, b.hour, b.id);
   const warn2 = taken ? `\n⛔ الموعد ده متأكد بالفعل لـ #${taken.id} (${taken.name})` : "";
-  return buttons(OWNER_NUMBER,
-    `${header}\n\nرقم الطلب: #${b.id}\n${bookingDetails(b)}\nالرقم: ${b.phone}\nhttps://wa.me/${b.phone}${warn}${warn2}`,
+  return Promise.all(OWNERS.map((n) => buttons(n,
+    `${header}\n\nرقم الطلب: #${b.id}\n${bookingDetails(b)}\n${contactLine(b.phone)}${warn}${warn2}`,
     [
       { id: `adm_ok_${b.id}`, title: "✅ تأكيد الحجز" },
       { id: `adm_alt_${b.id}`, title: "🔄 موعد بديل" },
       { id: `adm_no_${b.id}`, title: "❌ رفض" },
-    ]);
+    ])));
 }
 
 // تأكيد الحجز: إرسال تأكيد + اللوكيشن للعميل وإبلاغ الإدارة
@@ -361,7 +380,7 @@ function weekReport(offset) {
   const byDay = {};
   for (const b of items) (byDay[b.date] ||= []).push(b);
   const parts = Object.entries(byDay).map(([d, arr]) =>
-    `*${dayLabel(d)}*\n` + arr.map((b) => `• ${hourLabel(b.hour)} - ${b.name} - ${svcName(b)} (#${b.id})\n  ${b.phone}`).join("\n"));
+    `*${dayLabel(d)}*\n` + arr.map((b) => `• ${hourLabel(b.hour)} - ${b.name} - ${svcName(b)} (#${b.id})\n  ${hasNumber(b.phone) ? b.phone : "الرقم مخفي"}`).join("\n"));
   return `${head}\nالإجمالي: ${items.length} حجز\n\n${parts.join("\n\n")}`;
 }
 
@@ -388,7 +407,7 @@ async function handleAdmin(from, id, body, s) {
     const alts = bookings.filter((b) => b.status === "alt_proposed");
     if (!alts.length) return text(from, "مفيش مواعيد بديلة مستنية رد العميل.");
     return text(from, "🔄 مستنية رد العميل:\n\n" +
-      alts.map((b) => `#${b.id} ${b.name} - ${dayLabel(b.alt.date)} ${hourLabel(b.alt.hour)}\n  ${b.phone}`).join("\n\n"));
+      alts.map((b) => `#${b.id} ${b.name} - ${dayLabel(b.alt.date)} ${hourLabel(b.alt.hour)}\n  ${hasNumber(b.phone) ? b.phone : "الرقم مخفي"}`).join("\n\n"));
   }
   if (id === "adm_customer") { sessions.delete(from); return menu(from); }
   if (id === "adm_home" || (id === "back" && s.step?.startsWith("alt"))) { sessions.delete(from); return adminMenu(from); }
@@ -450,7 +469,7 @@ async function handleAdmin(from, id, body, s) {
       [{ id: `cus_acc_${b.id}`, title: "✅ موافق" }, { id: `cus_dec_${b.id}`, title: "❌ مش مناسب" }]);
     return text(from, ok
       ? `📤 اتبعت للعميل الموعد البديل: ${dayLabel(s.date)} ${hourLabel(hour)}\nهيوصلك إشعار لما يرد.`
-      : `⚠️ مقدرتش أبعت للعميل (غالباً عدّى 24 ساعة على آخر رسالة منه). كلمه مباشرة: https://wa.me/${b.phone}`);
+      : `⚠️ مقدرتش أبعت للعميل (غالباً عدّى 24 ساعة على آخر رسالة منه). كلمه مباشرة:\n${contactLine(b.phone)}`);
   }
   if (id?.startsWith("altday_") || id?.startsWith("althour_")) return text(from, "الجلسة انتهت، ابدأ تاني من «طلبات».");
 
@@ -518,11 +537,21 @@ app.post("/webhook", (req, res) => {
   res.sendStatus(200);
   for (const entry of req.body?.entry || []) {
     for (const change of entry.changes || []) {
+      // رسايل ميتا قبلتها وبعدين فشل توصيلها (مثلاً نافذة الـ 24 ساعة مقفولة)
+      for (const st of change.value?.statuses || []) {
+        if (st.status !== "failed") continue;
+        const e = st.errors?.[0] || {};
+        console.error(`delivery failed: ****${String(st.recipient_id || "").slice(-4)} code=${e.code} ${e.title || ""}`);
+      }
+      for (const c of change.value?.contacts || [])
+        if (c.user_id && c.profile?.username) usernames.set(c.user_id, c.profile.username);
       for (const msg of change.value?.messages || []) {
         if (seen.has(msg.id)) continue;
         seen.set(msg.id, Date.now());
         markRead(msg.id);
-        enqueue(msg.from, () => handle(msg.from, msg));
+        const from = msg.from || msg.from_user_id;
+        if (!from) { console.error("رسالة من غير مرسل"); continue; }
+        enqueue(from, () => handle(from, msg));
       }
     }
   }
