@@ -15,7 +15,7 @@ const { TOKEN, PHONE_ID, VERIFY_TOKEN, OWNER_NUMBER, APP_SECRET } = process.env;
 for (const [k, v] of Object.entries({ TOKEN, PHONE_ID, VERIFY_TOKEN, OWNER_NUMBER })) {
   if (!v) { console.error(`❌ المتغير ${k} مش موجود`); process.exit(1); }
 }
-const API = `https://graph.facebook.com/v21.0/${PHONE_ID}/messages`;
+const API = `https://graph.facebook.com/v27.0/${PHONE_ID}/messages`;
 
 // ====== عدّل هنا ======
 const STUDIO = "استوديو أرح قلبك";
@@ -528,6 +528,24 @@ app.post("/webhook", (req, res) => {
   }
   if (seen.size > 5000) for (const [k, t] of seen) if (Date.now() - t > 3600000) seen.delete(k);
 });
+
+// سياسة الخصوصية (مطلوبة لنشر تطبيق ميتا)
+const PRIVACY_HTML = `<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>سياسة الخصوصية - ${STUDIO}</title>
+<style>body{font-family:system-ui,Tahoma,sans-serif;max-width:680px;margin:32px auto;padding:0 20px;line-height:1.9;color:#222}</style></head><body>
+<h1>سياسة الخصوصية - ${STUDIO}</h1>
+<p>السياسة دي بتوضح بياناتك بتتستخدم إزاي لما تكلم بوت الواتساب الخاص بـ${STUDIO}.</p>
+<h2>البيانات اللي بنجمعها</h2>
+<p>رقم الواتساب، والاسم اللي بتكتبه، وتفاصيل الحجز (الخدمة واليوم والساعة وحالة الطلب). الرسائل اللي بتبعتها بتتعالج عشان البوت يرد عليك.</p>
+<h2>بنستخدمها في إيه</h2>
+<p>الرد عليك، وتنظيم حجوزات التسجيل وتأكيدها، وتوصيل طلبك لإدارة الاستوديو والدعم.</p>
+<h2>مين بيعالج البيانات</h2>
+<p>الرسائل بتعدّي على منصة واتساب للأعمال من Meta، وبيانات الحجز بتتحفظ على خوادم Render، وبتوصل لإدارة الاستوديو.</p>
+<h2>حذف بياناتك</h2>
+<p>اكتب «دعم» للبوت على الواتساب واطلب من فريق الاستوديو حذف بياناتك.</p>
+</body></html>`;
+app.get("/privacy", (_req, res) => res.type("html").send(PRIVACY_HTML));
 
 app.get("/", (_req, res) => res.send("Bot is running ✅"));
 app.listen(process.env.PORT || 3000, () => console.log("Bot running"));
