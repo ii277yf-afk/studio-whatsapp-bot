@@ -61,7 +61,13 @@ const hasNumber = (id) => /^\d+$/.test(id);
 const usernames = new Map(); // معرّف العميل -> اسم المستخدم
 // ملفات صغيرة محفوظة على القرص
 const load = (name, def) => { try { return JSON.parse(fs.readFileSync(`/var/data/${name}.json`, "utf8")); } catch { return def; } };
-const store = (name, data) => { try { fs.writeFileSync(`/var/data/${name}.json`, JSON.stringify(data)); } catch (e) { console.error(name, e.message); } };
+// الحفظ الآمن: نكتب في ملف مؤقت وبعدين نبدّله مرة واحدة، فلو السيرفر وقف في النص الملف القديم يفضل سليم
+function safeWrite(file, txt) {
+  const tmp = `${file}.tmp`, fd = fs.openSync(tmp, "w");
+  try { fs.writeFileSync(fd, txt); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fs.renameSync(tmp, file);
+}
+const store = (name, data) => { try { safeWrite(`/var/data/${name}.json`, JSON.stringify(data)); } catch (e) { console.error(name, e.message); } };
 // كل شخص نرد عليه من نفس رقم الاستوديو اللي كلّمه
 const routes = load("routes", {});
 function setRoute(id, phoneId) {
@@ -116,13 +122,44 @@ const STATUS_LABEL = {
   cancelled: "🗑️ ملغي",
 };
 const DB_FILE = "/var/data/bookings.json";
-let bookings = [];
-try { bookings = JSON.parse(fs.readFileSync(DB_FILE, "utf8")); } catch { bookings = []; }
+const BACKUP_DIR = "/var/data/backup"; // نسخة كل يوم، وبنحتفظ بآخر 14
+const BACKUP_KEEP = 14;
+const PREV_FILE = `${DB_FILE}.prev`;   // آخر نسخة قبل آخر تعديل
+const readBookings = (file) => { const a = JSON.parse(fs.readFileSync(file, "utf8")); if (!Array.isArray(a)) throw new Error("not a list"); return a; };
+const backupFiles = () => { try { return fs.readdirSync(BACKUP_DIR).filter((f) => /^bookings-\d{4}-\d{2}-\d{2}\.json$/.test(f)).sort(); } catch { return []; } };
+let recoveryNote = ""; // بيتبعت للإدارة لو الملف كان تالف ورجّعناه
+function loadBookings() {
+  try { return readBookings(DB_FILE); } catch (e) { console.error("bookings:", e.message); }
+  const exists = fs.existsSync(DB_FILE);
+  if (exists) try { fs.copyFileSync(DB_FILE, `${DB_FILE}.broken-${Date.now()}`); } catch {} // نسيب التالف للمراجعة
+  for (const f of [PREV_FILE, ...backupFiles().reverse().map((x) => `${BACKUP_DIR}/${x}`)]) {
+    try {
+      const a = readBookings(f);
+      recoveryNote = `🛟 ملف الحجوزات كان فيه مشكلة، ورجّعنا ${a.length} حجز من نسخة احتياطية (${f === PREV_FILE ? "آخر نسخة قبل آخر تعديل" : `يوم ${f.slice(-15, -5)}`}).\nراجع حجوزات الأسبوع، ممكن آخر حجز أو تعديل يكون ناقص.`;
+      return a;
+    } catch {}
+  }
+  if (exists) recoveryNote = "🚨 ملف الحجوزات تالف ومفيش نسخة احتياطية سليمة، فالبوت بدأ بقائمة فاضية.\nالملف التالف محفوظ على السيرفر، كلّم اللي بيساعدك في البوت.";
+  return [];
+}
+let bookings = loadBookings();
 // ترحيل الحجوزات القديمة (من النسخة اللي قبل كده) لتعتبر مؤكدة
 let nextId = 1;
 for (const b of bookings) { b.status ||= "confirmed"; nextId = Math.max(nextId, (b.id || 0) + 1); }
 for (const b of bookings) if (!b.id) b.id = nextId++;
-const saveBookings = () => fs.writeFileSync(DB_FILE, JSON.stringify(bookings, null, 2));
+function saveBookings() {
+  try { readBookings(DB_FILE); fs.copyFileSync(DB_FILE, PREV_FILE); } catch {} // مانبدّلش النسخة السليمة بملف تالف
+  safeWrite(DB_FILE, JSON.stringify(bookings, null, 2));
+}
+function dailyBackup() {
+  try {
+    const file = `${BACKUP_DIR}/bookings-${nowInTZ().date}.json`;
+    if (!bookings.length || fs.existsSync(file)) return;
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    safeWrite(file, JSON.stringify(bookings));
+    for (const f of backupFiles().slice(0, -BACKUP_KEEP)) fs.unlinkSync(`${BACKUP_DIR}/${f}`);
+  } catch (e) { console.error("backup:", e.message); }
+}
 const findBooking = (id) => bookings.find((b) => b.id === Number(id));
 
 // الموعد يعتبر محجوز فقط لو فيه حجز "مؤكد" عليه
@@ -968,13 +1005,13 @@ function handleSupport(from) {
   setSession(from, { step: "msg" });
   return text(from, n(from, "support_q"));
 }
-function sendMessageToOwner(m) {
+function sendMessageToOwner(m, owners = OWNERS) {
   const head = `💬 رسالة من عميل (#${m.id})\nلغته: ${LANGS[langOf(m.from)]}\n${contactLine(m.from)}`;
   const btns = [
     { id: `adm_rep_${m.id}`, title: "↩️ رد على العميل" },
     ...(TRANSLATE && !m.voice ? [{ id: `adm_tr_ar_${m.id}`, title: "🌐 ترجمة للعربي" }, { id: `adm_tr_en_${m.id}`, title: "🌐 To English" }] : []),
   ];
-  return Promise.all(OWNERS.map(async (n) => {
+  return Promise.all(owners.map(async (n) => {
     if (m.text.length <= 600) return buttons(n, `${head}\n\n${m.text}`, btns);
     await text(n, head);
     await text(n, m.text.slice(0, 4096));
@@ -1067,7 +1104,79 @@ function weekReport(offset) {
   return `${head}\nالإجمالي: ${items.length} حجز\n\n${parts.join("\n\n")}`;
 }
 
+// ---------- ملخص اليوم للإدارة ----------
+// كل يوم 12 الضهر بتوقيت مصر. الضغط على أي زرار فيه بيفتح نافذة الـ 24 ساعة من جديد، فالتنبيهات تفضل توصل
+const DIGEST_HOUR = 12;
+const DAY_MS = 24 * 3600 * 1000;
+const ownerSeen = load("owner_seen", {});   // رقم الإدارة -> وقت آخر رسالة منه
+const digestSent = load("digest_sent", {}); // رقم الإدارة -> تاريخ آخر ملخص
+const ownerOpen = (o) => Date.now() - (ownerSeen[o] || 0) < DAY_MS;
+function digestText(to) {
+  const today = nowInTZ().date, off = OFF_DAYS.includes(toUTC(today).getUTCDay());
+  const on = (date) => bookings.filter((b) => b.status === "confirmed" && b.date === date).sort((a, b) => a.hour - b.hour);
+  const mine = on(today), next = on(addDays(today, 1));
+  const pend = bookings.filter((b) => b.status === "pending").sort((a, b) => a.id - b.id);
+  const line = (b) => `• ${hourLabel(b.hour)} - ${b.name} - ${svcName(b)} (#${b.id})${b.coming ? " ✅ أكد الحضور" : ""}`;
+  // التذكير مابيوصلش للي عدّى على آخر رسالة منه 24 ساعة، فدول محتاجين حد يكلمهم
+  const call = mine.filter((b) => !b.reminded && !b.coming && !inWindow(b.phone) && !isPast(b.date, b.hour));
+  const quiet = OWNERS.filter((o) => o !== to && !ownerOpen(o));
+  return [
+    `☀️ *ملخص اليوم* - ${dayLabel(today)}`,
+    closed ? `🔴 الاستوديو مقفول دلوقتي (${CLOSED_LABEL[closed.type]})` : "",
+    mine.length ? `📅 *حجوزات النهارده: ${mine.length}*\n${mine.map(line).join("\n")}` : off ? "📅 النهارده إجازة الاستوديو" : "📅 مفيش حجوزات مؤكدة النهارده",
+    call.length ? `📞 *ماوصلهمش تذكير، كلّمهم:*\n${call.map((b) => `• ${b.name} - ${hourLabel(b.hour)}\n  ${hasNumber(b.phone) ? `https://wa.me/${b.phone}` : "الرقم مخفي"}`).join("\n")}` : "",
+    pend.length ? `⏳ *طلبات مستنية ردك: ${pend.length}*\n${pend.slice(0, 5).map((b) => `• #${b.id} ${b.name} - ${dayLabel(b.date)} ${hourLabel(b.hour)}${isPast(b.date, b.hour) ? " ⌛ موعده عدّى" : ""}`).join("\n")}${pend.length > 5 ? `\n(و${pend.length - 5} كمان في «الطلبات»)` : ""}` : "⏳ مفيش طلبات مستنية",
+    `🗓️ بكرة: ${next.length ? `${next.length} حجز` : "مفيش حجوزات"}`,
+    quiet.length ? `🔕 التنبيهات واقفة عند: ${quiet.map((o) => "+" + o).join("، ")}\nخليه يبعت «ادمن» للبوت.` : "",
+    "👇 دوس على أي زرار عشان التنبيهات تفضل توصلك لبكرة",
+  ].filter(Boolean).join("\n\n");
+}
+async function sendDigest(to) {
+  let body = digestText(to);
+  if (body.length > 1000) { // رسالة الأزرار آخرها 1024 حرف
+    for (let at = 0; at < body.length; at += 4000) await text(to, body.slice(at, at + 4000));
+    body = "👇 دوس على أي زرار عشان التنبيهات تفضل توصلك لبكرة";
+  }
+  return buttons(to, body, [
+    { id: "adm_seen", title: "👍 تمام" }, { id: "adm_pending", title: "⏳ الطلبات" }, { id: "adm_week0", title: "📅 حجوزات الأسبوع" },
+  ]);
+}
+let digestBusy = false;
+async function checkDigest() {
+  if (digestBusy) return;
+  digestBusy = true;
+  try {
+    dailyBackup();
+    const today = nowInTZ(), noon = cairoToUTC(today.date, DIGEST_HOUR).getTime(), now = Date.now();
+    for (const o of OWNERS) {
+      if (digestSent[o] === today.date || today.hour < 9) continue;
+      if ((ownerSeen[o] || digestSent[o]) && !ownerOpen(o)) continue; // مش هيوصل. أول ما يكلم البوت هنقوله اللي فاته
+      // لو النافذة هتقفل قبل 12 بشوية، نبعت قبلها بـ 10 دقايق
+      const due = ownerSeen[o] ? Math.min(noon, ownerSeen[o] + DAY_MS - 10 * 60 * 1000) : noon;
+      if (now < due || now > noon + 5 * 3600 * 1000) continue;
+      digestSent[o] = today.date; store("digest_sent", digestSent);
+      await sendDigest(o);
+    }
+  } catch (e) { console.error("digest:", e.message); } finally { digestBusy = false; }
+}
+setInterval(checkDigest, Number(process.env.DIGEST_EVERY_MS) || 60 * 1000);
+
+// رقم إدارة رجع يكلم البوت بعد ما النافذة كانت مقفولة: نبلّغه باللي فاته
+async function ownerBack(from) {
+  const last = ownerSeen[from];
+  ownerSeen[from] = Date.now(); store("owner_seen", ownerSeen);
+  if (last && Date.now() - last < DAY_MS) return;
+  const pend = bookings.filter((b) => b.status === "pending").length;
+  const lost = last ? messages.filter((m) => !m.replied && Date.parse(m.at) > last + DAY_MS) : [];
+  if (!pend && !lost.length) return;
+  await buttons(from, `🔔 ${last ? "عدّى أكتر من 24 ساعة على آخر رسالة منك، فممكن تنبيهات ماوصلتكش." : "التنبيهات اشتغلت عندك."}${pend ? `\n\n⏳ طلبات حجز مستنية ردك: ${pend}` : ""}${lost.length ? `\n💬 رسايل عملاء ماتردش عليها: ${lost.length}${lost.length > 5 ? " (هنبعتلك آخر 5)" : ""}` : ""}`,
+    [{ id: "adm_pending", title: "⏳ الطلبات" }, { id: "adm_home", title: "🛠️ لوحة الإدارة" }]);
+  for (const m of lost.slice(-5)) await sendMessageToOwner(m.voice ? { ...m, text: "🎤 رسالة صوتية ماوصلتكش، كلّم العميل يبعتها تاني" } : m, [from]);
+}
+
 async function handleAdmin(from, id, body, s) {
+  if (id === "adm_seen") return text(from, "👍 تمام، التنبيهات هتفضل توصلك لحد ملخص بكرة إن شاء الله.");
+
   // ---- حالة الاستوديو (إجازة / صيانة)
   const closeStudio = async (type, txt) => {
     setClosed({ type, text: txt, at: new Date().toISOString() });
@@ -1140,6 +1249,8 @@ async function handleAdmin(from, id, body, s) {
   if (s.step === "adm_reply" && body && !id) {
     sessions.delete(from);
     const ok = await text(s.to, `${t(s.to, "reply_head")}\n${body.slice(0, 3900)}`, `ردك على الرسالة #${s.msgId}`);
+    const answered = findMessage(s.msgId);
+    if (ok && answered) { answered.replied = true; store("messages", messages); }
     for (const n of OWNERS) if (n !== from) await text(n, `↩️ اترد على رسالة العميل #${s.msgId}:\n${body.slice(0, 3900)}`);
     return text(from, ok
       ? "✅ ردك اتبعت للعميل.\n(لو ماوصلوش هننبّهك)"
@@ -1307,6 +1418,7 @@ async function handleAdmin(from, id, body, s) {
 // ======================================================================
 async function handle(from, msg) {
   if (!isOwner(from)) touchClient(from);
+  else await ownerBack(from).catch((e) => console.error("owner back:", e.message));
   const s = getSession(from);
   let id = msg.type === "interactive"
     ? (msg.interactive?.list_reply || msg.interactive?.button_reply || msg.interactive?.[msg.interactive?.type])?.id || null
@@ -1461,4 +1573,7 @@ for (const f of ["welcome.jpg", "welcome.mp4", ...Object.values(CARD_FILES)])
   app.get(`/${f}`, (_req, res) => fs.existsSync(path.join(__dirname, f)) ? res.sendFile(path.join(__dirname, f)) : res.sendStatus(404));
 app.get("/building.jpg", (_req, res) => fs.existsSync(PHOTO_FILE) ? res.sendFile(PHOTO_FILE) : res.sendStatus(404));
 app.get("/", (_req, res) => res.send("Bot is running ✅"));
-app.listen(process.env.PORT || 3000, () => { console.log("Bot running"); setIceBreakers(); });
+app.listen(process.env.PORT || 3000, () => { console.log("Bot running"); setIceBreakers();
+  dailyBackup();
+  if (recoveryNote) { try { saveBookings(); } catch (e) { console.error(e.message); } notifyOwner(recoveryNote); }
+});
