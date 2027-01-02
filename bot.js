@@ -619,6 +619,13 @@ const CARD_FILES = { svc_audio: "card-audio.jpg", svc_video: "card-video.jpg", s
 const cardsReady = Object.values(CARD_FILES).every((f) => fs.existsSync(path.join(__dirname, f)));
 let cardsBad = 0;
 const serviceList = (to) => list(to, stepLine(to, 1) + t(to, "which"), t(to, "pick"), bi(to, "s_main", t(to, "back"), 24), [...serviceRows(to), backRow(to)]);
+const cardTitle = (to, id) => bi(to, id.slice(4), `${SVC_ICONS[id]} ${t(to, id)}`);
+// ضغطة العميل: زراير القوايم بترجع interactive، وزراير الكروت ممكن ترجع button ومعاها payload أو اسم الزرار بس
+function tapId(from, msg) {
+  const i = msg.interactive, r = i?.list_reply || i?.button_reply || i?.[i?.type] || msg.button;
+  const vals = [r?.id, r?.payload, r?.title, r?.text, msg.text?.body].filter((v) => typeof v === "string").map((v) => v.trim());
+  return Object.keys(SERVICES).find((k) => vals.includes(k) || vals.includes(cardTitle(from, k))) || r?.id || r?.payload || null;
+}
 function askService(to) {
   if (!cardsReady || Date.now() - cardsBad < 3600 * 1000) return serviceList(to);
   const ar = langOf(to) === "ar";
@@ -631,7 +638,7 @@ function askService(to) {
         card_index: i, type: "cta_url",
         header: { type: "image", image: { link: `${BASE_URL}/${CARD_FILES[id]}` } },
         body: { text: `*${t(to, id)}*${ar ? ` | ${T.en[id]}` : ""}\n${mt(to, id.replace("svc_", "d_"))}`.slice(0, 160) },
-        action: { buttons: [{ type: "quick_reply", quick_reply: { id, title: bi(to, id.slice(4), `${SVC_ICONS[id]} ${t(to, id)}`) } }] },
+        action: { buttons: [{ type: "quick_reply", quick_reply: { id, title: cardTitle(to, id) } }] },
       })) },
     },
   });
@@ -1420,9 +1427,7 @@ async function handle(from, msg) {
   if (!isOwner(from)) touchClient(from);
   else await ownerBack(from).catch((e) => console.error("owner back:", e.message));
   const s = getSession(from);
-  let id = msg.type === "interactive"
-    ? (msg.interactive?.list_reply || msg.interactive?.button_reply || msg.interactive?.[msg.interactive?.type])?.id || null
-    : null;
+  let id = tapId(from, msg);
   const body = msg.type === "text" ? msg.text.body.trim() : "";
   if (s.step === "idle" && Object.hasOwn(ICE, body)) { // سؤال جاهز: لو أول مرة يختار اللغة، وبعدها يكمّل في نفس الطلب
     id = ICE[body];
@@ -1461,6 +1466,12 @@ async function handle(from, msg) {
   if (id === "back" || MENU_WORDS.includes(body.toLowerCase())) { sessions.delete(from); return menu(from); }
   if (["دعم", "support"].includes(body.toLowerCase())) return handleSupport(from);
 
+  // ضغطة على كارت خدمة ومافهمناهاش: نعرض القائمة العادية بدل ما نرجّع العميل للأول، ونسجّل شكلها
+  if (s.step === "service" && !id && ["interactive", "button", "unsupported", "unknown"].includes(msg.type)) {
+    console.error("ضغطة كارت مش مفهومة:", msg.type, JSON.stringify(msg.interactive || msg.button || msg.errors || Object.keys(msg)));
+    cardsBad = Date.now();
+    return serviceList(from);
+  }
   return handleCustomer(from, id, body, s, msg);
 }
 
